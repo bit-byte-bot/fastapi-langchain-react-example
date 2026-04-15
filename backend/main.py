@@ -7,8 +7,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.encoders import jsonable_encoder
 from langchain_anthropic import ChatAnthropic
-from langchain_core.load import dumpd
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -31,11 +31,17 @@ def get_weather(city: str, units: str = "fahrenheit") -> dict:
     }
 
 
-model = ChatAnthropic(
-    model_name=os.environ.get("MODEL", "claude-sonnet-4-5"),
-    max_tokens=8192,
-    thinking={"type": "enabled", "budget_tokens": 2048},
-)
+model_kwargs: dict[str, Any] = {
+    "model_name": os.environ.get("MODEL", "claude-sonnet-4-5"),
+    "max_tokens": 8192,
+    "thinking": {"type": "enabled", "budget_tokens": 2048},
+}
+if api_key := os.environ.get("ANTHROPIC_API_KEY"):
+    model_kwargs["api_key"] = api_key
+if base_url := os.environ.get("ANTHROPIC_BASE_URL"):
+    model_kwargs["base_url"] = base_url
+
+model = ChatAnthropic(**model_kwargs)
 
 agent = create_deep_agent(
     model=model,
@@ -57,7 +63,17 @@ app.add_middleware(
 
 
 def sse(event: str, data: Any) -> str:
-    return f"event: {event}\ndata: {json.dumps(dumpd(data))}\n\n"
+    return f"event: {event}\ndata: {json.dumps(jsonable_encoder(data))}\n\n"
+
+
+@app.get("/api/threads/{thread_id}/state")
+async def get_state(thread_id: str):
+    try:
+        state = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+    except Exception:
+        return {"values": {"messages": []}, "next": []}
+    values = state.values or {"messages": []}
+    return {"values": jsonable_encoder(values), "next": list(state.next)}
 
 
 @app.post("/api/stream")
@@ -102,4 +118,13 @@ async def stream(request: Request):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+    reload = os.environ.get("RELOAD", "1") != "0"
+    uvicorn.run(
+        "main:app" if reload else app,
+        host=os.environ.get("HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "8000")),
+        reload=reload,
+        reload_dirs=["."] if reload else None,
+        log_level=os.environ.get("LOG_LEVEL", "debug" if reload else "info"),
+    )

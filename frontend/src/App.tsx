@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useStream, FetchStreamTransport } from "@langchain/langgraph-sdk/react";
 import type { Message as LGMessage } from "@langchain/langgraph-sdk";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   Conversation,
@@ -35,6 +36,32 @@ import { WeatherCard } from "./WeatherCard";
 
 const transport = new FetchStreamTransport({ apiUrl: "/api/stream" });
 
+const THREAD_EVENT = "thread-url-change";
+const readThreadFromUrl = () =>
+  new URL(window.location.href).searchParams.get("thread") ?? undefined;
+const writeThreadToUrl = (id: string | undefined) => {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set("thread", id);
+  else url.searchParams.delete("thread");
+  window.history.replaceState(null, "", url);
+  window.dispatchEvent(new Event(THREAD_EVENT));
+};
+const subscribeThread = (cb: () => void) => {
+  window.addEventListener(THREAD_EVENT, cb);
+  window.addEventListener("popstate", cb);
+  return () => {
+    window.removeEventListener(THREAD_EVENT, cb);
+    window.removeEventListener("popstate", cb);
+  };
+};
+function useThreadIdFromUrl() {
+  return useSyncExternalStore(
+    subscribeThread,
+    readThreadFromUrl,
+    () => undefined,
+  );
+}
+
 type Block =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
@@ -50,15 +77,48 @@ function getBlocks(m: LGMessage): Block[] {
   return (m.content as Block[]) ?? [];
 }
 
+type ThreadState = { values: { messages?: LGMessage[] }; next: string[] };
+
+async function fetchThreadState(id: string): Promise<ThreadState> {
+  const res = await fetch(`/api/threads/${id}/state`);
+  if (!res.ok) throw new Error(`state ${res.status}`);
+  return res.json();
+}
+
+const threadStateKey = (id: string | undefined) => ["thread", id] as const;
+
 export default function App() {
   const [input, setInput] = useState("");
+  const threadId = useThreadIdFromUrl();
+  const qc = useQueryClient();
+
+  const historyQuery = useQuery({
+    queryKey: threadStateKey(threadId),
+    queryFn: () => fetchThreadState(threadId!),
+    enabled: !!threadId,
+  });
+  const historyMessages = historyQuery.data?.values.messages ?? [];
+
   const thread = useStream<{ messages: LGMessage[] }>({
     transport,
     messagesKey: "messages",
+    threadId,
+    onThreadId: writeThreadToUrl,
+    initialValues: { messages: historyMessages },
+    onFinish: () => {
+      const current = readThreadFromUrl();
+      if (current) void qc.invalidateQueries({ queryKey: threadStateKey(current) });
+    },
   });
 
+  // Custom transport: thread.messages is only populated while/after a submit
+  // in the current session. On fresh page load with an existing thread, fall
+  // back to the server-checkpointed history (via react-query).
+  const messages =
+    thread.messages.length > 0 ? thread.messages : historyMessages;
+
   const toolResults = new Map<string, string>();
-  for (const m of thread.messages) {
+  for (const m of messages) {
     if (m.type === "tool" && m.tool_call_id) {
       toolResults.set(
         m.tool_call_id,
@@ -75,7 +135,7 @@ export default function App() {
 
       <Conversation className="flex-1">
         <ConversationContent>
-          {thread.messages.map((m, i) => {
+          {messages.map((m, i) => {
             if (m.type === "tool") return null;
 
             if (m.type === "human") {
@@ -96,7 +156,7 @@ export default function App() {
               const blocks = getBlocks(m);
               const toolCalls: ToolCall[] =
                 (m as unknown as { tool_calls?: ToolCall[] }).tool_calls ?? [];
-              const isLast = i === thread.messages.length - 1;
+              const isLast = i === messages.length - 1;
               const streaming = thread.isLoading && isLast;
 
               return (
