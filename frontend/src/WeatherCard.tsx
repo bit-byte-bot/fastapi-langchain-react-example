@@ -1,7 +1,7 @@
 import { CloudIcon, DropletIcon, WindIcon } from "lucide-react";
 
-type Partial = { city?: string; units?: string };
-type Result = {
+export type WeatherArgs = { city?: string; units?: string };
+export type WeatherResult = {
   city: string;
   temperature: number;
   units: string;
@@ -15,8 +15,8 @@ export function WeatherCard({
   result,
   streaming,
 }: {
-  args: Partial;
-  result?: Result;
+  args: WeatherArgs;
+  result?: WeatherResult;
   streaming: boolean;
 }) {
   const city = result?.city ?? args.city ?? "…";

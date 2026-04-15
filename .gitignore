@@ -6,3 +6,7 @@ __pycache__
 .uv
 uv.lock
 package-lock.json
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

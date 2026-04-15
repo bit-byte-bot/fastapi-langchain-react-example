@@ -1,16 +1,17 @@
 import json
 import os
+from contextlib import asynccontextmanager
 from typing import Any
 
 from deepagents import create_deep_agent
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from fastapi.encoders import jsonable_encoder
 from langchain_anthropic import ChatAnthropic
 from langchain_core.tools import tool
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 load_dotenv()
 
@@ -31,29 +32,38 @@ def get_weather(city: str, units: str = "fahrenheit") -> dict:
     }
 
 
-model_kwargs: dict[str, Any] = {
-    "model_name": os.environ.get("MODEL", "claude-sonnet-4-5"),
-    "max_tokens": 8192,
-    "thinking": {"type": "enabled", "budget_tokens": 2048},
-}
-if api_key := os.environ.get("ANTHROPIC_API_KEY"):
-    model_kwargs["api_key"] = api_key
-if base_url := os.environ.get("ANTHROPIC_BASE_URL"):
-    model_kwargs["base_url"] = base_url
+def _build_model() -> ChatAnthropic:
+    kwargs: dict[str, Any] = {
+        "model_name": os.environ.get("MODEL", "claude-sonnet-4-5"),
+        "max_tokens": 8192,
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+    }
+    if api_key := os.environ.get("ANTHROPIC_API_KEY"):
+        kwargs["api_key"] = api_key
+    if base_url := os.environ.get("ANTHROPIC_BASE_URL"):
+        kwargs["base_url"] = base_url
+    return ChatAnthropic(**kwargs)
 
-model = ChatAnthropic(**model_kwargs)
 
-agent = create_deep_agent(
-    model=model,
-    tools=[get_weather],
-    system_prompt=(
-        "You are a helpful assistant. When the user asks about weather, "
-        "call the get_weather tool. Think step-by-step before acting."
-    ),
-    checkpointer=InMemorySaver(),
-)
+DB_PATH = os.environ.get("CHECKPOINT_DB", "checkpoints.sqlite")
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with AsyncSqliteSaver.from_conn_string(DB_PATH) as checkpointer:
+        app.state.agent = create_deep_agent(
+            model=_build_model(),
+            tools=[get_weather],
+            system_prompt=(
+                "You are a helpful assistant. When the user asks about weather, "
+                "call the get_weather tool. Think step-by-step before acting."
+            ),
+            checkpointer=checkpointer,
+        )
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -67,7 +77,8 @@ def sse(event: str, data: Any) -> str:
 
 
 @app.get("/api/threads/{thread_id}/state")
-async def get_state(thread_id: str):
+async def get_state(request: Request, thread_id: str):
+    agent = request.app.state.agent
     try:
         state = await agent.aget_state({"configurable": {"thread_id": thread_id}})
     except Exception:
@@ -78,6 +89,7 @@ async def get_state(thread_id: str):
 
 @app.post("/api/stream")
 async def stream(request: Request):
+    agent = request.app.state.agent
     body = await request.json()
     input_data = body.get("input") or {}
     config = body.get("config") or {}
