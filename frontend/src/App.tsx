@@ -1,6 +1,36 @@
 import { useState } from "react";
 import { useStream, FetchStreamTransport } from "@langchain/langgraph-sdk/react";
-import type { Message } from "@langchain/langgraph-sdk";
+import type { Message as LGMessage } from "@langchain/langgraph-sdk";
+
+import {
+  Conversation,
+  ConversationContent,
+  ConversationScrollButton,
+} from "@/components/ai-elements/conversation";
+import {
+  Message,
+  MessageContent,
+  MessageResponse,
+} from "@/components/ai-elements/message";
+import {
+  Reasoning,
+  ReasoningContent,
+  ReasoningTrigger,
+} from "@/components/ai-elements/reasoning";
+import {
+  Tool,
+  ToolContent,
+  ToolHeader,
+  ToolInput,
+  ToolOutput,
+} from "@/components/ai-elements/tool";
+import {
+  PromptInput,
+  PromptInputBody,
+  PromptInputFooter,
+  PromptInputSubmit,
+  PromptInputTextarea,
+} from "@/components/ai-elements/prompt-input";
 import { WeatherCard } from "./WeatherCard";
 
 const transport = new FetchStreamTransport({ apiUrl: "/api/stream" });
@@ -8,12 +38,12 @@ const transport = new FetchStreamTransport({ apiUrl: "/api/stream" });
 type Block =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
-  | { type: "tool_use"; id?: string; name: string; input?: unknown }
+  | { type: "tool_use"; id?: string; name?: string; input?: unknown }
   | { type: string; [k: string]: unknown };
 
 type ToolCall = { id?: string; name: string; args: Record<string, unknown> };
 
-function contentBlocks(m: Message): Block[] {
+function getBlocks(m: LGMessage): Block[] {
   if (typeof m.content === "string") {
     return m.content ? [{ type: "text", text: m.content }] : [];
   }
@@ -22,12 +52,11 @@ function contentBlocks(m: Message): Block[] {
 
 export default function App() {
   const [input, setInput] = useState("");
-  const thread = useStream<{ messages: Message[] }>({
+  const thread = useStream<{ messages: LGMessage[] }>({
     transport,
     messagesKey: "messages",
   });
 
-  // Map tool_call_id -> ToolMessage content for rendering results
   const toolResults = new Map<string, string>();
   for (const m of thread.messages) {
     if (m.type === "tool" && m.tool_call_id) {
@@ -38,51 +67,59 @@ export default function App() {
     }
   }
 
+  const status = thread.isLoading ? "streaming" : "ready";
+
   return (
-    <div style={{ maxWidth: 820, margin: "2rem auto", fontFamily: "system-ui", padding: "0 1rem" }}>
-      <h1>Deep Agent</h1>
+    <div className="flex flex-col h-dvh max-w-3xl mx-auto p-4 gap-4">
+      <h1 className="text-2xl font-semibold">Deep Agent</h1>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        {thread.messages.map((m, i) => {
-          if (m.type === "tool") return null; // rendered inside tool_use card
+      <Conversation className="flex-1">
+        <ConversationContent>
+          {thread.messages.map((m, i) => {
+            if (m.type === "tool") return null;
 
-          if (m.type === "human") {
-            return (
-              <Bubble key={m.id ?? i} role="you" bg="#eef">
-                <div style={{ whiteSpace: "pre-wrap" }}>
-                  {typeof m.content === "string" ? m.content : JSON.stringify(m.content)}
-                </div>
-              </Bubble>
-            );
-          }
+            if (m.type === "human") {
+              const text =
+                typeof m.content === "string"
+                  ? m.content
+                  : JSON.stringify(m.content);
+              return (
+                <Message from="user" key={m.id ?? i}>
+                  <MessageContent>
+                    <MessageResponse>{text}</MessageResponse>
+                  </MessageContent>
+                </Message>
+              );
+            }
 
-          if (m.type === "ai") {
-            const blocks = contentBlocks(m);
-            // tool_calls from LangChain (partial args during streaming)
-            const toolCalls: ToolCall[] =
-              ((m as unknown as { tool_calls?: ToolCall[] }).tool_calls) ?? [];
+            if (m.type === "ai") {
+              const blocks = getBlocks(m);
+              const toolCalls: ToolCall[] =
+                (m as unknown as { tool_calls?: ToolCall[] }).tool_calls ?? [];
+              const isLast = i === thread.messages.length - 1;
+              const streaming = thread.isLoading && isLast;
 
-            return (
-              <Bubble key={m.id ?? i} role="assistant" bg="#f7f7f8">
-                {blocks.map((b, bi) => {
-                  if (b.type === "thinking") {
-                    return (
-                      <ThinkingBlock key={bi} text={(b as { thinking: string }).thinking} />
-                    );
-                  }
-                  if (b.type === "text") {
-                    return (
-                      <div key={bi} style={{ whiteSpace: "pre-wrap", marginTop: bi ? 8 : 0 }}>
-                        {(b as { text: string }).text}
-                      </div>
-                    );
-                  }
-                  // tool_use blocks are rendered below via tool_calls; skip here
-                  return null;
-                })}
+              return (
+                <Message from="assistant" key={m.id ?? i}>
+                  <MessageContent>
+                    {blocks.map((b, bi) => {
+                      if (b.type === "thinking") {
+                        const text = (b as { thinking: string }).thinking ?? "";
+                        return (
+                          <Reasoning key={bi} isStreaming={streaming}>
+                            <ReasoningTrigger />
+                            <ReasoningContent>{text}</ReasoningContent>
+                          </Reasoning>
+                        );
+                      }
+                      if (b.type === "text") {
+                        const text = (b as { text: string }).text;
+                        if (!text) return null;
+                        return <MessageResponse key={bi}>{text}</MessageResponse>;
+                      }
+                      return null;
+                    })}
 
-                {toolCalls.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
                     {toolCalls.map((tc) => {
                       const resultStr = tc.id ? toolResults.get(tc.id) : undefined;
                       let result: unknown;
@@ -93,146 +130,81 @@ export default function App() {
                           result = resultStr;
                         }
                       }
-                      const streaming = thread.isLoading && !resultStr;
+                      const state = !resultStr
+                        ? streaming
+                          ? "input-streaming"
+                          : "input-available"
+                        : "output-available";
+
+                      const output =
+                        tc.name === "get_weather" ? (
+                          <WeatherCard
+                            args={tc.args as { city?: string; units?: string }}
+                            result={
+                              result as Parameters<
+                                typeof WeatherCard
+                              >[0]["result"]
+                            }
+                            streaming={!resultStr}
+                          />
+                        ) : resultStr ? (
+                          <pre className="text-xs whitespace-pre-wrap">
+                            {typeof result === "string"
+                              ? result
+                              : JSON.stringify(result, null, 2)}
+                          </pre>
+                        ) : null;
+
                       return (
-                        <ToolCallView
-                          key={tc.id ?? tc.name}
-                          toolCall={tc}
-                          result={result}
-                          streaming={streaming}
-                        />
+                        <Tool key={tc.id ?? tc.name} defaultOpen>
+                          <ToolHeader
+                            type={`tool-${tc.name}` as `tool-${string}`}
+                            state={state}
+                          />
+                          <ToolContent>
+                            <ToolInput input={tc.args} />
+                            <ToolOutput output={output} errorText={undefined} />
+                          </ToolContent>
+                        </Tool>
                       );
                     })}
-                  </div>
-                )}
-              </Bubble>
-            );
-          }
+                  </MessageContent>
+                </Message>
+              );
+            }
 
-          return null;
-        })}
+            return null;
+          })}
 
-        {thread.isLoading && <div style={{ opacity: 0.6 }}>…streaming</div>}
-        {thread.error ? (
-          <div style={{ color: "crimson" }}>
-            {String((thread.error as Error)?.message ?? thread.error)}
-          </div>
-        ) : null}
-      </div>
+          {thread.error ? (
+            <div className="text-destructive text-sm">
+              {String((thread.error as Error)?.message ?? thread.error)}
+            </div>
+          ) : null}
+        </ConversationContent>
+        <ConversationScrollButton />
+      </Conversation>
 
-      <form
-        style={{ display: "flex", gap: 8, marginTop: 20 }}
-        onSubmit={(e) => {
+      <PromptInput
+        onSubmit={(msg, e) => {
           e.preventDefault();
-          if (!input.trim()) return;
-          thread.submit({ messages: [{ type: "human", content: input }] });
+          const text = msg.text?.trim();
+          if (!text) return;
+          thread.submit({ messages: [{ type: "human", content: text }] });
           setInput("");
         }}
       >
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Try: what's the weather in Tokyo?"
-          style={{ flex: 1, padding: 10, borderRadius: 8, border: "1px solid #ccc" }}
-          disabled={thread.isLoading}
-        />
-        {thread.isLoading ? (
-          <button type="button" onClick={() => thread.stop()}>Stop</button>
-        ) : (
-          <button type="submit">Send</button>
-        )}
-      </form>
-    </div>
-  );
-}
-
-function Bubble({
-  role,
-  bg,
-  children,
-}: {
-  role: string;
-  bg: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div style={{ padding: 12, borderRadius: 10, background: bg }}>
-      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, opacity: 0.6, marginBottom: 6 }}>
-        {role}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function ThinkingBlock({ text }: { text: string }) {
-  return (
-    <details
-      open
-      style={{
-        background: "#fffaf0",
-        border: "1px dashed #e0b37a",
-        borderRadius: 8,
-        padding: "8px 10px",
-        marginBottom: 8,
-        fontSize: 13,
-      }}
-    >
-      <summary style={{ cursor: "pointer", color: "#a05a00" }}>💭 reasoning</summary>
-      <div style={{ whiteSpace: "pre-wrap", marginTop: 6, color: "#5c3a00" }}>{text}</div>
-    </details>
-  );
-}
-
-function ToolCallView({
-  toolCall,
-  result,
-  streaming,
-}: {
-  toolCall: ToolCall;
-  result: unknown;
-  streaming: boolean;
-}) {
-  if (toolCall.name === "get_weather") {
-    return (
-      <WeatherCard
-        args={toolCall.args as { city?: string; units?: string }}
-        result={result as Parameters<typeof WeatherCard>[0]["result"]}
-        streaming={streaming}
-      />
-    );
-  }
-  // Generic tool call rendering
-  return (
-    <div
-      style={{
-        border: "1px solid #ddd",
-        borderRadius: 8,
-        padding: 10,
-        background: "white",
-        fontFamily: "ui-monospace, monospace",
-        fontSize: 12,
-      }}
-    >
-      <div style={{ fontWeight: 600, marginBottom: 4 }}>
-        🔧 {toolCall.name} {streaming ? "…" : ""}
-      </div>
-      <pre style={{ margin: 0, whiteSpace: "pre-wrap" }}>
-        {JSON.stringify(toolCall.args, null, 2)}
-      </pre>
-      {result !== undefined && (
-        <pre
-          style={{
-            marginTop: 8,
-            padding: 8,
-            background: "#f3f4f6",
-            borderRadius: 6,
-            whiteSpace: "pre-wrap",
-          }}
-        >
-          {typeof result === "string" ? result : JSON.stringify(result, null, 2)}
-        </pre>
-      )}
+        <PromptInputBody>
+          <PromptInputTextarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Try: what's the weather in Tokyo?"
+          />
+        </PromptInputBody>
+        <PromptInputFooter>
+          <PromptInputSubmit status={status} onStop={() => thread.stop()} />
+        </PromptInputFooter>
+      </PromptInput>
     </div>
   );
 }
