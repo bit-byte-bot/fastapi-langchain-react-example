@@ -34,10 +34,12 @@ import { ActivitySummary } from "./tool-renderers/ActivitySummary";
 import { PinnedPlan, type Todo } from "./tool-renderers/PinnedPlan";
 import { ReplayControls } from "./tool-renderers/ReplayControls";
 
-const liveTransport = new FetchStreamTransport({ apiUrl: "/api/stream" });
 const recordController = new RecordController();
 const replayController = new ReplayController();
-const recordingTransport = new RecordingTransport(liveTransport, recordController);
+const liveTransport = new RecordingTransport({
+  apiUrl: "/api/stream",
+  controller: recordController,
+});
 const replayTransport = new ReplayTransport(replayController);
 
 // Exposed for dev/test only. Gated behind Vite's DEV flag so it's dead code
@@ -64,7 +66,6 @@ const dispatcherTransport = {
     payload: Parameters<FetchStreamTransport["stream"]>[0],
   ): ReturnType<FetchStreamTransport["stream"]> => {
     if (modeRef.current === "replay") return replayTransport.stream(payload);
-    if (modeRef.current === "record") return recordingTransport.stream(payload);
     return liveTransport.stream(payload);
   },
 };
