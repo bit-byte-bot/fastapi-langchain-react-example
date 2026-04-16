@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from deepagents import create_deep_agent
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
@@ -17,6 +18,10 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 load_dotenv()
+
+DEFAULT_MODEL = os.environ.get("MODEL", "claude-sonnet-4-5")
+LITELLM_BASE = (os.environ.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
+LITELLM_KEY = os.environ.get("ANTHROPIC_API_KEY") or ""
 
 
 @tool
@@ -35,20 +40,48 @@ def get_weather(city: str, units: str = "fahrenheit") -> dict:
     }
 
 
-def _build_model() -> ChatAnthropic:
+def _build_model(model_id: str) -> ChatAnthropic:
     kwargs: dict[str, Any] = {
-        "model_name": os.environ.get("MODEL", "claude-sonnet-4-5"),
+        "model_name": model_id,
         "max_tokens": 8192,
         "thinking": {"type": "enabled", "budget_tokens": 2048},
         "default_headers": {
             "anthropic-beta": "interleaved-thinking-2025-05-14",
         },
     }
-    if api_key := os.environ.get("ANTHROPIC_API_KEY"):
-        kwargs["api_key"] = api_key
-    if base_url := os.environ.get("ANTHROPIC_BASE_URL"):
-        kwargs["base_url"] = base_url
+    if LITELLM_KEY:
+        kwargs["api_key"] = LITELLM_KEY
+    if LITELLM_BASE:
+        kwargs["base_url"] = LITELLM_BASE
     return ChatAnthropic(**kwargs)
+
+
+SYSTEM_PROMPT = (
+    "You are a helpful assistant. When the user asks about weather, "
+    "call the get_weather tool. Think step-by-step before acting."
+)
+
+
+def _build_agent(model_id: str, checkpointer):
+    # Append a model-specific marker to the system prompt so prompt-hash
+    # based caches (notably LiteLLM's Vertex context-cache) don't match
+    # across models. Without this, LiteLLM reuses a CachedContent created
+    # for an earlier model and Vertex rejects with "CachedContent model
+    # has to be the same".
+    system = f"{SYSTEM_PROMPT}\n\n[model={model_id}]"
+    return create_deep_agent(
+        model=_build_model(model_id),
+        tools=[get_weather],
+        system_prompt=system,
+        checkpointer=checkpointer,
+    )
+
+
+def _get_agent(app: FastAPI, model_id: str):
+    agents = app.state.agents
+    if model_id not in agents:
+        agents[model_id] = _build_agent(model_id, app.state.checkpointer)
+    return agents[model_id]
 
 
 DB_PATH = os.environ.get("CHECKPOINT_DB", "checkpoints.sqlite")
@@ -57,15 +90,11 @@ DB_PATH = os.environ.get("CHECKPOINT_DB", "checkpoints.sqlite")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with AsyncSqliteSaver.from_conn_string(DB_PATH) as checkpointer:
-        app.state.agent = create_deep_agent(
-            model=_build_model(),
-            tools=[get_weather],
-            system_prompt=(
-                "You are a helpful assistant. When the user asks about weather, "
-                "call the get_weather tool. Think step-by-step before acting."
-            ),
-            checkpointer=checkpointer,
-        )
+        app.state.checkpointer = checkpointer
+        app.state.agents = {}
+        # Pre-build the default agent so the first request doesn't pay the
+        # ChatAnthropic + deepagent graph compile cost.
+        _get_agent(app, DEFAULT_MODEL)
         yield
 
 
@@ -84,7 +113,9 @@ def sse(event: str, data: Any) -> str:
 
 @app.get("/api/threads/{thread_id}/state")
 async def get_state(request: Request, thread_id: str):
-    agent = request.app.state.agent
+    # The checkpointer is shared across agents; any agent can read state by
+    # thread_id. Use the default one so we don't need a model hint here.
+    agent = _get_agent(request.app, DEFAULT_MODEL)
     try:
         state = await agent.aget_state({"configurable": {"thread_id": thread_id}})
     except Exception:
@@ -93,12 +124,49 @@ async def get_state(request: Request, thread_id: str):
     return {"values": jsonable_encoder(values), "next": list(state.next)}
 
 
+@app.get("/api/models")
+async def list_models():
+    if not LITELLM_BASE:
+        return {"models": [DEFAULT_MODEL], "default": DEFAULT_MODEL}
+    headers = {"Authorization": f"Bearer {LITELLM_KEY}"} if LITELLM_KEY else {}
+    # LiteLLM proxies expose /models (and /v1/models). Try the bare path,
+    # fall through to the OpenAI-prefixed one.
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for path in ("/models", "/v1/models"):
+            try:
+                r = await client.get(f"{LITELLM_BASE}{path}", headers=headers)
+            except Exception:
+                continue
+            if r.status_code != 200:
+                continue
+            try:
+                data = r.json()
+            except Exception:
+                continue
+            raw = data.get("data", data) if isinstance(data, dict) else data
+            if not isinstance(raw, list):
+                continue
+            ids: list[str] = []
+            for item in raw:
+                if isinstance(item, str):
+                    ids.append(item)
+                elif isinstance(item, dict):
+                    mid = item.get("id") or item.get("model_name") or item.get("name")
+                    if isinstance(mid, str):
+                        ids.append(mid)
+            if ids:
+                return {"models": sorted(set(ids)), "default": DEFAULT_MODEL}
+    return {"models": [DEFAULT_MODEL], "default": DEFAULT_MODEL}
+
+
 @app.post("/api/stream")
 async def stream(request: Request):
-    agent = request.app.state.agent
     body = await request.json()
     input_data = body.get("input") or {}
     config = body.get("config") or {}
+    configurable = config.get("configurable") or {}
+    model_id = configurable.get("model") or DEFAULT_MODEL
+    agent = _get_agent(request.app, model_id)
     command = body.get("command")
 
     graph_input: Any

@@ -6,7 +6,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useStream, FetchStreamTransport } from "@langchain/langgraph-sdk/react";
-import type { Message as LGMessage } from "@langchain/langgraph-sdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   RecordController,
@@ -15,6 +14,7 @@ import {
   ReplayTransport,
 } from "./record-replay";
 import { DebugPanel } from "./DebugPanel";
+import { ModelSelector } from "./ModelSelector";
 
 import {
   Conversation,
@@ -26,7 +26,6 @@ import {
   MessageContent,
   MessageResponse,
 } from "@/components/ai-elements/message";
-import { Reasoning } from "@/components/ai-elements/reasoning";
 import {
   PromptInput,
   PromptInputBody,
@@ -34,11 +33,16 @@ import {
   PromptInputSubmit,
   PromptInputTextarea,
 } from "@/components/ai-elements/prompt-input";
-import type { WeatherArgs } from "./WeatherCard";
 import { getRichRenderer } from "./tool-renderers";
-import { ActivitySummary } from "./tool-renderers/ActivitySummary";
+import { ActivityFeed, type FeedItem } from "./tool-renderers/ActivityFeed";
 import { PinnedPlan, type Todo } from "./tool-renderers/PinnedPlan";
 import { ReplayControls } from "./tool-renderers/ReplayControls";
+import {
+  getOrderedItems,
+  type AppMessage,
+  type ToolCall,
+  type TurnItem,
+} from "./turn-items";
 
 const recordController = new RecordController();
 const replayController = new ReplayController();
@@ -100,14 +104,6 @@ const subscribeThread = (cb: () => void) => {
 const useThreadIdFromUrl = () =>
   useSyncExternalStore(subscribeThread, readThreadFromUrl);
 
-type Block =
-  | { type: "text"; text: string }
-  | { type: "thinking"; thinking: string };
-
-type ToolCall =
-  | { id?: string; name: "get_weather"; args: WeatherArgs }
-  | { id?: string; name: string; args: Record<string, unknown> };
-
 function parseToolResult<T>(str: string | undefined): T | string | undefined {
   if (str === undefined) return undefined;
   try {
@@ -115,28 +111,6 @@ function parseToolResult<T>(str: string | undefined): T | string | undefined {
   } catch {
     return str;
   }
-}
-
-type AppMessage = LGMessage<ToolCall>;
-
-// Anthropic emits block kinds (thinking, tool_use) beyond the SDK's
-// MessageContentComplex; we widen at the parse boundary and keep only
-// the ones we render.
-type RawBlock = { type: string; text?: unknown; thinking?: unknown };
-
-function getBlocks(m: AppMessage): Block[] {
-  if (typeof m.content === "string") {
-    return m.content ? [{ type: "text", text: m.content }] : [];
-  }
-  return (m.content as RawBlock[]).flatMap((b): Block[] => {
-    if (b.type === "text" && typeof b.text === "string") {
-      return [{ type: "text", text: b.text }];
-    }
-    if (b.type === "thinking" && typeof b.thinking === "string") {
-      return [{ type: "thinking", thinking: b.thinking }];
-    }
-    return [];
-  });
 }
 
 type ThreadState = { values: { messages?: AppMessage[] }; next: string[] };
@@ -159,6 +133,11 @@ export default function App() {
     modeRef.current = m;
     setModeState(m);
   };
+  const [model, setModelState] = useState<string | undefined>(() =>
+    typeof window !== "undefined"
+      ? sessionStorage.getItem("selectedModel") ?? undefined
+      : undefined,
+  );
 
   // Synthetic threadId for replay. Bumping this triggers the SDK's internal
   // stream.clear() (via its threadId-change useEffect), which resets
@@ -276,162 +255,134 @@ export default function App() {
       />
       <div className="flex items-center gap-3 pr-12">
         <h1 className="text-lg sm:text-2xl font-semibold">Deep Agent</h1>
-        <button
-          type="button"
-          onClick={() => {
-            writeThreadToUrl(undefined);
-            thread.stop();
-          }}
-          className="ml-auto rounded-md border border-border/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          aria-label="Start a new thread"
-        >
-          + New thread
-        </button>
+        <div className="ml-auto flex items-center gap-2">
+          <ModelSelector
+            value={model}
+            onChange={(m) => {
+              if (m === model) return;
+              sessionStorage.setItem("selectedModel", m);
+              setModelState(m);
+              // Providers that cache context against the initial model
+              // (Vertex AI in particular) reject a request whose
+              // CachedContent model differs from the request's model. Reset
+              // to a fresh thread so the next turn starts clean with the
+              // newly-selected model.
+              writeThreadToUrl(undefined);
+              thread.stop();
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              writeThreadToUrl(undefined);
+              thread.stop();
+            }}
+            className="rounded-md border border-border/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            aria-label="Start a new thread"
+          >
+            + New thread
+          </button>
+        </div>
       </div>
 
       <Conversation className="flex-1">
         <ConversationContent>
-          {(() => {
-            // Group consecutive AI messages into one logical turn. DeepAgents
-            // often splits a turn across multiple AI messages (tool_calls →
-            // tool results → text), and rendering each as its own <Message>
-            // makes the hierarchy ambiguous.
-            type Turn =
-              | { kind: "user"; id: string; text: string }
-              | {
-                  kind: "assistant";
-                  id: string;
-                  blocks: Block[];
-                  toolCalls: ToolCall[];
-                  endIdx: number;
-                };
-            const turns: Turn[] = [];
-            for (let i = 0; i < messages.length; i++) {
-              const m = messages[i];
-              if (!m) continue;
-              if (m.type === "tool") continue;
-              if (m.type === "human") {
-                const text =
-                  typeof m.content === "string"
-                    ? m.content
-                    : JSON.stringify(m.content);
-                turns.push({ kind: "user", id: m.id ?? `u-${i}`, text });
-                continue;
-              }
-              if (m.type === "ai") {
-                const last = turns[turns.length - 1];
-                const blocks = getBlocks(m);
-                const calls = (m.tool_calls ?? []) as ToolCall[];
-                if (last?.kind === "assistant") {
-                  last.blocks.push(...blocks);
-                  last.toolCalls.push(...calls);
-                  last.endIdx = i;
-                } else {
-                  // Copy `calls` — the turn owns its toolCalls array, and later
-                  // AI messages in the same turn push into it. Aliasing the
-                  // SDK's message.tool_calls here mutated that message's array
-                  // on every render, inflating counts unboundedly.
-                  turns.push({
-                    kind: "assistant",
-                    id: m.id ?? `a-${i}`,
-                    blocks,
-                    toolCalls: [...calls],
-                    endIdx: i,
-                  });
-                }
-              }
-            }
+          {messages.map((m, i) => {
+            if (!m) return null;
+            if (m.type === "tool") return null;
 
-            return turns.map((turn, ti) => {
-              if (turn.kind === "user") {
-                return (
-                  <Message from="user" key={turn.id}>
-                    <MessageContent>
-                      <MessageResponse>{turn.text}</MessageResponse>
-                    </MessageContent>
-                  </Message>
-                );
-              }
-
-              const isLastTurn = ti === turns.length - 1;
-              const hasPendingCalls = turn.toolCalls.some(
-                (tc) => tc.id && !toolResults.has(tc.id),
-              );
-              const streaming = thread.isLoading && isLastTurn;
-              const activityStreaming =
-                thread.isLoading && (isLastTurn || hasPendingCalls);
-
-              // Aggregate all thinking blocks from this turn (interleaved
-              // thinking emits one per tool-call step). Join with a separator
-              // so expanded view preserves the reasoning arc, but the trigger
-              // preview only surfaces the latest line.
-              const thinkingText = turn.blocks
-                .filter((b): b is Extract<Block, { type: "thinking" }> =>
-                  b.type === "thinking" && typeof b.thinking === "string",
-                )
-                .map((b) => b.thinking)
-                .join("\n\n---\n\n");
-
-              const activityCalls: ToolCall[] = [];
-              const richCalls: ToolCall[] = [];
-              for (const tc of turn.toolCalls) {
-                if (tc.name === "write_todos") continue;
-                if (getRichRenderer(tc.name)) richCalls.push(tc);
-                else activityCalls.push(tc);
-              }
-
+            if (m.type === "human") {
+              const text =
+                typeof m.content === "string"
+                  ? m.content
+                  : JSON.stringify(m.content);
               return (
-                <Message from="assistant" key={turn.id}>
+                <Message from="user" key={m.id ?? `u-${i}`}>
                   <MessageContent>
-                    {thinkingText && (
-                      <Reasoning isStreaming={streaming}>
-                        {thinkingText}
-                      </Reasoning>
-                    )}
-
-                    {activityCalls.length > 0 && (
-                      <ActivitySummary
-                        toolCalls={activityCalls}
-                        toolResults={toolResults}
-                        streaming={activityStreaming}
-                      />
-                    )}
-
-                    {richCalls.map((tc) => {
-                      const resultStr = tc.id
-                        ? toolResults.get(tc.id)
-                        : undefined;
-                      const done = Boolean(resultStr);
-                      const result = resultStr
-                        ? parseToolResult<unknown>(resultStr)
-                        : undefined;
-                      const Renderer = getRichRenderer(tc.name)!;
-                      return (
-                        <Renderer
-                          key={tc.id ?? tc.name}
-                          args={tc.args}
-                          result={result}
-                          streaming={!done}
-                        />
-                      );
-                    })}
-
-                    {turn.blocks.map((b, bi) => {
-                      if (b.type === "text") {
-                        if (!b.text) return null;
-                        return (
-                          <MessageResponse key={`text-${bi}`}>
-                            {b.text}
-                          </MessageResponse>
-                        );
-                      }
-                      return null;
-                    })}
+                    <MessageResponse>{text}</MessageResponse>
                   </MessageContent>
                 </Message>
               );
-            });
-          })()}
+            }
+
+            if (m.type !== "ai") return null;
+
+            // Un-merged layout: each AI message is its own row. Within a row
+            // we show text (streams naturally via the SDK) + an ActivityFeed
+            // for that message's thinking + tool calls. Classification across
+            // messages is no longer needed — the final-answer message just
+            // happens to be the last AI row and streams its text.
+            const items = getOrderedItems(m);
+            const narration = items
+              .filter((it): it is Extract<TurnItem, { kind: "text" }> => it.kind === "text")
+              .map((it) => it.text)
+              .join("\n\n");
+
+            // Thinking is hidden in the collapsed view (the verb status is
+            // all that shows), but kept in feedItems so the chrono trace on
+            // expand includes it.
+            const feedItems: FeedItem[] = [];
+            const richCalls: ToolCall[] = [];
+            for (const it of items) {
+              if (it.kind === "thinking") {
+                feedItems.push(it);
+                continue;
+              }
+              if (it.kind !== "tool") continue;
+              const tc = it.toolCall;
+              if (tc.name === "write_todos") continue;
+              if (getRichRenderer(tc.name)) richCalls.push(tc);
+              else feedItems.push({ kind: "tool", toolCall: tc });
+            }
+
+            // Skip the row entirely if there's nothing meaningful to show:
+            // no narration, no tool calls, no rich card. Thinking-only
+            // messages fall in this bucket (thinking items never render on
+            // their own).
+            const hasToolItem = feedItems.some((it) => it.kind === "tool");
+            if (!narration && !hasToolItem && richCalls.length === 0) {
+              return null;
+            }
+
+            const isInFlight =
+              thread.isLoading && i === messages.length - 1;
+
+            return (
+              <Message from="assistant" key={m.id ?? `a-${i}`}>
+                <MessageContent>
+                  {narration && <MessageResponse>{narration}</MessageResponse>}
+
+                  {feedItems.length > 0 && (
+                    <ActivityFeed
+                      items={feedItems}
+                      narration={narration}
+                      toolResults={toolResults}
+                      streaming={isInFlight}
+                    />
+                  )}
+
+                  {richCalls.map((tc) => {
+                    const resultStr = tc.id
+                      ? toolResults.get(tc.id)
+                      : undefined;
+                    const done = Boolean(resultStr);
+                    const result = resultStr
+                      ? parseToolResult<unknown>(resultStr)
+                      : undefined;
+                    const Renderer = getRichRenderer(tc.name)!;
+                    return (
+                      <Renderer
+                        key={tc.id ?? tc.name}
+                        args={tc.args}
+                        result={result}
+                        streaming={!done}
+                      />
+                    );
+                  })}
+                </MessageContent>
+              </Message>
+            );
+          })}
 
           {thread.error ? (
             <div className="text-destructive text-sm">
@@ -459,7 +410,10 @@ export default function App() {
             const text = msg.text?.trim();
             if (!text) return;
             recordController.noteUserInput(text);
-            thread.submit({ messages: [{ type: "human", content: text }] });
+            thread.submit(
+              { messages: [{ type: "human", content: text }] },
+              model ? { config: { configurable: { model } } } : undefined,
+            );
             setInput("");
           }}
         >
