@@ -1,47 +1,24 @@
 import { FetchStreamTransport } from "@langchain/langgraph-sdk/react";
 
 // --- Recording format --------------------------------------------------------
-// v2 stores raw SSE byte chunks exactly as they came from the fetch reader,
-// timestamped with ms-since-turn-start. Bytes are base64'd so the JSON stays
-// UTF-8 safe even if a chunk boundary splits a multi-byte sequence.
+// Raw SSE byte chunks as they came off the fetch reader, timestamped with
+// ms-since-turn-start. Bytes are base64'd so the JSON stays UTF-8 safe even
+// if a chunk boundary splits a multi-byte sequence.
 
-export type RecordedChunkV2 = { t: number; bytes: string };
+export type RecordedChunk = { t: number; bytes: string };
 
-export type RecordedTurnV2 = {
+export type RecordedTurn = {
   userInput: string;
   threadId: string;
   startedAt: number;
-  chunks: RecordedChunkV2[];
+  chunks: RecordedChunk[];
 };
 
-export type RecordingV2 = {
+export type Recording = {
   version: 2;
   createdAt: string;
-  turns: RecordedTurnV2[];
+  turns: RecordedTurn[];
 };
-
-// v1 is kept as a read-only format so the four recordings captured before the
-// switch still replay.
-export type RecordedEventV1 = {
-  t: number;
-  event: string;
-  data: unknown;
-  id?: string;
-};
-export type RecordedTurnV1 = {
-  userInput: string;
-  threadId: string;
-  startedAt: number;
-  events: RecordedEventV1[];
-};
-export type RecordingV1 = {
-  version: 1;
-  createdAt: string;
-  turns: RecordedTurnV1[];
-};
-
-export type Recording = RecordingV1 | RecordingV2;
-export type RecordedTurn = RecordedTurnV1 | RecordedTurnV2;
 
 // --- Types for transport integration ----------------------------------------
 
@@ -72,7 +49,7 @@ function base64ToBytes(b64: string): Uint8Array {
 
 export class RecordController {
   private _recording = false;
-  private turns: RecordedTurnV2[] = [];
+  private turns: RecordedTurn[] = [];
   private pendingInput: string | null = null;
   private listeners = new Set<() => void>();
 
@@ -101,9 +78,9 @@ export class RecordController {
     this.emit();
   }
 
-  stop(): RecordingV2 {
+  stop(): Recording {
     this._recording = false;
-    const rec: RecordingV2 = {
+    const rec: Recording = {
       version: 2,
       createdAt: new Date().toISOString(),
       turns: this.turns,
@@ -116,9 +93,9 @@ export class RecordController {
     if (this._recording) this.pendingInput = text;
   }
 
-  beginTurn(threadId: string): RecordedTurnV2 | null {
+  beginTurn(threadId: string): RecordedTurn | null {
     if (!this._recording) return null;
-    const turn: RecordedTurnV2 = {
+    const turn: RecordedTurn = {
       userInput: this.pendingInput ?? "",
       threadId,
       startedAt: Date.now(),
@@ -130,7 +107,7 @@ export class RecordController {
     return turn;
   }
 
-  pushChunk(turn: RecordedTurnV2, bytes: Uint8Array, t: number) {
+  pushChunk(turn: RecordedTurn, bytes: Uint8Array, t: number) {
     turn.chunks.push({ t, bytes: bytesToBase64(bytes) });
     this.emit();
   }
@@ -178,7 +155,7 @@ export class RecordingTransport {
 
 async function drainToRecording(
   stream: ReadableStream<Uint8Array>,
-  turn: RecordedTurnV2,
+  turn: RecordedTurn,
   startedAt: number,
   controller: RecordController,
 ) {
@@ -289,14 +266,14 @@ export class ReplayTransport {
 
   stream(payload: StreamPayload) {
     const turn = this.controller.currentTurn();
-    const byteChunks = turn ? toByteChunks(turn) : [];
+    const chunks = turn?.chunks ?? [];
     const ctrl = this.controller;
     const signal = payload.signal;
 
     const body = new ReadableStream<Uint8Array>({
       async start(rsController) {
         const startWall = performance.now();
-        for (const { t, bytes } of byteChunks) {
+        for (const { t, bytes } of chunks) {
           while (!signal.aborted) {
             if (ctrl.paused) {
               await sleep(50);
@@ -313,12 +290,9 @@ export class ReplayTransport {
             rsController.close();
             return;
           }
-          rsController.enqueue(bytes);
+          rsController.enqueue(base64ToBytes(bytes));
         }
         rsController.close();
-      },
-      cancel() {
-        // Playback aborted — nothing to clean up.
       },
     });
 
@@ -334,25 +308,6 @@ export class ReplayTransport {
     });
     return inner.stream(payload);
   }
-}
-
-// Unify v1 events and v2 chunks into a single byte-chunk timeline.
-function toByteChunks(
-  turn: RecordedTurn,
-): { t: number; bytes: Uint8Array }[] {
-  if ("chunks" in turn) {
-    return turn.chunks.map((c) => ({ t: c.t, bytes: base64ToBytes(c.bytes) }));
-  }
-  // v1: re-encode each parsed event as a minimal SSE frame. Timing granularity
-  // matches the original capture (one frame per recorded event).
-  const enc = new TextEncoder();
-  return turn.events.map((e) => {
-    let frame = "";
-    if (e.id) frame += `id: ${e.id}\n`;
-    frame += `event: ${e.event}\n`;
-    frame += `data: ${JSON.stringify(e.data)}\n\n`;
-    return { t: e.t, bytes: enc.encode(frame) };
-  });
 }
 
 function sleep(ms: number) {
@@ -392,7 +347,7 @@ export async function fetchBackendRecording(id: string): Promise<Recording> {
   const res = await fetch(`/api/recordings/${encodeURIComponent(id)}`);
   if (!res.ok) throw new Error(`fetch failed: ${res.status}`);
   const obj = (await res.json()) as Recording;
-  if ((obj.version !== 1 && obj.version !== 2) || !Array.isArray(obj.turns)) {
+  if (obj.version !== 2 || !Array.isArray(obj.turns)) {
     throw new Error("invalid recording body");
   }
   return obj;
