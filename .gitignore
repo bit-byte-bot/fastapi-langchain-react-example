@@ -10,3 +10,9 @@ package-lock.json
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+
+# playwright test outputs
+tests/artifacts/
+tests/frames/
+tests/test-results/
+tests/playwright-report/

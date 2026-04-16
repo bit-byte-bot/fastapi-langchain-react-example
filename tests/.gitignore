@@ -1,0 +1,5 @@
+node_modules/
+artifacts/
+frames/
+playwright-report/
+test-results/
