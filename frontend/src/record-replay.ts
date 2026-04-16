@@ -91,7 +91,12 @@ export class RecordController {
   }
 
   pushEvent(turn: RecordedTurn, evt: StreamEvent, t: number) {
-    turn.events.push({ t, event: evt.event, data: evt.data, id: evt.id });
+    // Deep-clone at capture time: downstream (the SDK's StreamManager) stores
+    // `evt.data` by reference as its streamValues, and subsequent message-mode
+    // chunks can mutate nested arrays in place. Without cloning, the recording
+    // holds references to objects that keep growing until save time.
+    const data = structuredClone(evt.data);
+    turn.events.push({ t, event: evt.event, data, id: evt.id });
     this.emit();
   }
 }
