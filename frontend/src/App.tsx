@@ -293,11 +293,15 @@ export default function App() {
                   last.toolCalls.push(...calls);
                   last.endIdx = i;
                 } else {
+                  // Copy `calls` — the turn owns its toolCalls array, and later
+                  // AI messages in the same turn push into it. Aliasing the
+                  // SDK's message.tool_calls here mutated that message's array
+                  // on every render, inflating counts unboundedly.
                   turns.push({
                     kind: "assistant",
                     id: m.id ?? `a-${i}`,
                     blocks,
-                    toolCalls: calls,
+                    toolCalls: [...calls],
                     endIdx: i,
                   });
                 }
