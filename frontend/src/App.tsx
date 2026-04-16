@@ -1,4 +1,10 @@
-import { useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useStream, FetchStreamTransport } from "@langchain/langgraph-sdk/react";
 import type { Message as LGMessage } from "@langchain/langgraph-sdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -146,7 +152,7 @@ const EMPTY_MESSAGES: AppMessage[] = [];
 
 export default function App() {
   const [input, setInput] = useState("");
-  const threadId = useThreadIdFromUrl();
+  const urlThreadId = useThreadIdFromUrl();
   const qc = useQueryClient();
   const [mode, setModeState] = useState<Mode>("live");
   const setMode = (m: Mode) => {
@@ -154,10 +160,20 @@ export default function App() {
     setModeState(m);
   };
 
+  // Synthetic threadId for replay. Bumping this triggers the SDK's internal
+  // stream.clear() (via its threadId-change useEffect), which resets
+  // MessageTupleManager + streamValues so a second Play doesn't double-concat
+  // tokens onto the first play's accumulated chunks.
+  const [replayNonce, setReplayNonce] = useState(0);
+  const threadId =
+    mode === "replay" ? `replay-${replayNonce}` : urlThreadId;
+
+  // Skip the history fetch when replaying — synthetic replay ids don't
+  // correspond to any real thread on the backend.
   const historyQuery = useQuery({
     queryKey: threadStateKey(threadId),
     queryFn: () => fetchThreadState(threadId!),
-    enabled: !!threadId,
+    enabled: !!threadId && mode !== "replay",
   });
   const historyMessages = historyQuery.data?.values.messages ?? EMPTY_MESSAGES;
   const initialValues = useMemo(
@@ -169,10 +185,13 @@ export default function App() {
     transport: dispatcherTransport,
     messagesKey: "messages",
     threadId,
-    onThreadId: writeThreadToUrl,
+    onThreadId: (id) => {
+      // Don't persist synthetic replay ids to the URL.
+      if (mode !== "replay") writeThreadToUrl(id);
+    },
     initialValues,
     onFinish: (state) => {
-      if (!threadId) return;
+      if (!threadId || mode === "replay") return;
       qc.setQueryData(threadStateKey(threadId), {
         values: state.values,
         next: [],
@@ -219,13 +238,27 @@ export default function App() {
   // Explicit Play-turn trigger: only fires when the user clicks Play in the
   // replay controls. Load / Prev / Next do NOT auto-submit anymore — the user
   // sees what turn is loaded, then presses Play to watch it.
-  const triggerReplay = () => {
+  //
+  // We bump replayNonce to force a threadId change, which makes the SDK clear
+  // its MessageTupleManager + streamValues. The actual submit happens in the
+  // effect below, after the SDK's internal clear() has run.
+  const pendingReplayRef = useRef(false);
+
+  useEffect(() => {
+    if (!pendingReplayRef.current) return;
+    if (mode !== "replay") return;
+    pendingReplayRef.current = false;
     const turn = replayController.currentTurn();
     if (!turn) return;
     replayController.setPaused(false);
     thread.submit({
       messages: [{ type: "human", content: turn.userInput || "(replay)" }],
     });
+  }, [replayNonce, mode, thread]);
+
+  const triggerReplay = () => {
+    pendingReplayRef.current = true;
+    setReplayNonce((n) => n + 1);
   };
 
   const exitReplay = () => {
