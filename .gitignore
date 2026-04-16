@@ -16,3 +16,7 @@ tests/artifacts/
 tests/frames/
 tests/test-results/
 tests/playwright-report/
+
+# scratch screenshots and MCP playwright session output at repo root
+/*.png
+.playwright-mcp/

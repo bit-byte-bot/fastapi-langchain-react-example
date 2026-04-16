@@ -1,11 +1,14 @@
 import json
 import os
+import re
 from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from deepagents import create_deep_agent
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -37,6 +40,9 @@ def _build_model() -> ChatAnthropic:
         "model_name": os.environ.get("MODEL", "claude-sonnet-4-5"),
         "max_tokens": 8192,
         "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "default_headers": {
+            "anthropic-beta": "interleaved-thinking-2025-05-14",
+        },
     }
     if api_key := os.environ.get("ANTHROPIC_API_KEY"):
         kwargs["api_key"] = api_key
@@ -126,6 +132,83 @@ async def stream(request: Request):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+RECORDINGS_DIR = Path(os.environ.get("RECORDINGS_DIR", "./recordings")).resolve()
+RECORDINGS_DIR.mkdir(exist_ok=True)
+
+
+_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+
+
+def _slug(s: str) -> str:
+    return _SLUG_RE.sub("-", s.lower()).strip("-")[:40]
+
+
+def _recording_path(rec_id: str) -> Path:
+    if not rec_id or "/" in rec_id or ".." in rec_id:
+        raise HTTPException(400, "invalid id")
+    p = (RECORDINGS_DIR / f"{rec_id}.json").resolve()
+    if RECORDINGS_DIR not in p.parents:
+        raise HTTPException(400, "invalid id")
+    return p
+
+
+@app.get("/api/recordings")
+async def list_recordings():
+    items = []
+    for p in sorted(RECORDINGS_DIR.glob("*.json"), reverse=True):
+        try:
+            with p.open() as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        items.append({
+            "id": p.stem,
+            "filename": p.name,
+            "createdAt": data.get("createdAt"),
+            "label": data.get("label"),
+            "turns": len(data.get("turns", [])),
+        })
+    return items
+
+
+@app.get("/api/recordings/{rec_id}")
+async def get_recording(rec_id: str):
+    p = _recording_path(rec_id)
+    if not p.exists():
+        raise HTTPException(404, "not found")
+    with p.open() as f:
+        return json.load(f)
+
+
+@app.post("/api/recordings")
+async def save_recording(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict) or "turns" not in body:
+        raise HTTPException(400, "invalid recording body")
+    label = body.get("label") or ""
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    slug = _slug(label)
+    name = f"{ts}-{slug}" if slug else ts
+    p = _recording_path(name)
+    # Collision guard if two recordings arrive within the same second.
+    counter = 0
+    while p.exists():
+        counter += 1
+        p = _recording_path(f"{name}-{counter}")
+    with p.open("w") as f:
+        json.dump(body, f)
+    return {"id": p.stem, "filename": p.name}
+
+
+@app.delete("/api/recordings/{rec_id}")
+async def delete_recording(rec_id: str):
+    p = _recording_path(rec_id)
+    if not p.exists():
+        raise HTTPException(404, "not found")
+    p.unlink()
+    return {"ok": True}
 
 
 if __name__ == "__main__":

@@ -2,6 +2,13 @@ import { useMemo, useState, useSyncExternalStore } from "react";
 import { useStream, FetchStreamTransport } from "@langchain/langgraph-sdk/react";
 import type { Message as LGMessage } from "@langchain/langgraph-sdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  RecordController,
+  RecordingTransport,
+  ReplayController,
+  ReplayTransport,
+} from "./record-replay";
+import { DebugPanel } from "./DebugPanel";
 
 import {
   Conversation,
@@ -13,18 +20,7 @@ import {
   MessageContent,
   MessageResponse,
 } from "@/components/ai-elements/message";
-import {
-  Reasoning,
-  ReasoningContent,
-  ReasoningTrigger,
-} from "@/components/ai-elements/reasoning";
-import {
-  Tool,
-  ToolContent,
-  ToolHeader,
-  ToolInput,
-  ToolOutput,
-} from "@/components/ai-elements/tool";
+import { Reasoning } from "@/components/ai-elements/reasoning";
 import {
   PromptInput,
   PromptInputBody,
@@ -32,9 +28,46 @@ import {
   PromptInputSubmit,
   PromptInputTextarea,
 } from "@/components/ai-elements/prompt-input";
-import { WeatherCard, type WeatherArgs, type WeatherResult } from "./WeatherCard";
+import type { WeatherArgs } from "./WeatherCard";
+import { getRichRenderer } from "./tool-renderers";
+import { ActivitySummary } from "./tool-renderers/ActivitySummary";
+import { PinnedPlan, type Todo } from "./tool-renderers/PinnedPlan";
+import { ReplayControls } from "./tool-renderers/ReplayControls";
 
-const transport = new FetchStreamTransport({ apiUrl: "/api/stream" });
+const liveTransport = new FetchStreamTransport({ apiUrl: "/api/stream" });
+const recordController = new RecordController();
+const replayController = new ReplayController();
+const recordingTransport = new RecordingTransport(liveTransport, recordController);
+const replayTransport = new ReplayTransport(replayController);
+
+// Exposed for dev/test only. Gated behind Vite's DEV flag so it's dead code
+// in production builds.
+if (import.meta.env.DEV && typeof window !== "undefined") {
+  (window as unknown as Record<string, unknown>).__rr = {
+    recordController,
+    replayController,
+    replayTransport,
+    setMode: (m: "live" | "record" | "replay") => {
+      modeRef.current = m;
+    },
+    getMode: () => modeRef.current,
+  };
+}
+
+type Mode = "live" | "record" | "replay";
+// Holds the active mode so the dispatcher (stable across renders) reads the
+// current one without rebuilding the transport useStream captured.
+const modeRef = { current: "live" as Mode };
+
+const dispatcherTransport = {
+  stream: (
+    payload: Parameters<FetchStreamTransport["stream"]>[0],
+  ): ReturnType<FetchStreamTransport["stream"]> => {
+    if (modeRef.current === "replay") return replayTransport.stream(payload);
+    if (modeRef.current === "record") return recordingTransport.stream(payload);
+    return liveTransport.stream(payload);
+  },
+};
 
 // history.replaceState doesn't fire popstate, so we dispatch a synthetic event
 // to notify the external store of writes that happen in-app.
@@ -114,6 +147,11 @@ export default function App() {
   const [input, setInput] = useState("");
   const threadId = useThreadIdFromUrl();
   const qc = useQueryClient();
+  const [mode, setModeState] = useState<Mode>("live");
+  const setMode = (m: Mode) => {
+    modeRef.current = m;
+    setModeState(m);
+  };
 
   const historyQuery = useQuery({
     queryKey: threadStateKey(threadId),
@@ -127,7 +165,7 @@ export default function App() {
   );
 
   const thread = useStream<{ messages: AppMessage[] }>({
-    transport,
+    transport: dispatcherTransport,
     messagesKey: "messages",
     threadId,
     onThreadId: writeThreadToUrl,
@@ -157,107 +195,205 @@ export default function App() {
     }
   }
 
+  // Surface the most recent plan from any write_todos call across the
+  // conversation; the panel below mutates in place rather than stacking.
+  const latestTodos: Todo[] = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.type !== "ai") continue;
+      const calls = (m.tool_calls ?? []) as ToolCall[];
+      for (let j = calls.length - 1; j >= 0; j--) {
+        const tc = calls[j];
+        if (tc.name === "write_todos") {
+          const todos = (tc.args as { todos?: Todo[] }).todos;
+          if (Array.isArray(todos)) return todos;
+        }
+      }
+    }
+    return [];
+  })();
+
   const status = thread.isLoading ? "streaming" : "ready";
 
+  // Explicit Play-turn trigger: only fires when the user clicks Play in the
+  // replay controls. Load / Prev / Next do NOT auto-submit anymore — the user
+  // sees what turn is loaded, then presses Play to watch it.
+  const triggerReplay = () => {
+    const turn = replayController.currentTurn();
+    if (!turn) return;
+    replayController.setPaused(false);
+    thread.submit({
+      messages: [{ type: "human", content: turn.userInput || "(replay)" }],
+    });
+  };
+
+  const exitReplay = () => {
+    replayController.clear();
+    setMode("live");
+  };
+
   return (
-    <div className="flex flex-col h-dvh max-w-3xl mx-auto p-4 gap-4">
-      <h1 className="text-2xl font-semibold">Deep Agent</h1>
+    <div className="flex flex-col h-dvh max-w-3xl mx-auto px-3 py-2 sm:px-4 sm:py-4 gap-3 sm:gap-4">
+      <DebugPanel
+        record={recordController}
+        replay={replayController}
+        mode={mode}
+        onModeChange={setMode}
+      />
+      <div className="flex items-center gap-3 pr-12">
+        <h1 className="text-lg sm:text-2xl font-semibold">Deep Agent</h1>
+        <button
+          type="button"
+          onClick={() => {
+            writeThreadToUrl(undefined);
+            thread.stop();
+          }}
+          className="ml-auto rounded-md border border-border/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          aria-label="Start a new thread"
+        >
+          + New thread
+        </button>
+      </div>
 
       <Conversation className="flex-1">
         <ConversationContent>
-          {messages.map((m, i) => {
-            if (m.type === "tool") return null;
-
-            if (m.type === "human") {
-              const text =
-                typeof m.content === "string"
-                  ? m.content
-                  : JSON.stringify(m.content);
-              return (
-                <Message from="user" key={m.id ?? i}>
-                  <MessageContent>
-                    <MessageResponse>{text}</MessageResponse>
-                  </MessageContent>
-                </Message>
-              );
+          {(() => {
+            // Group consecutive AI messages into one logical turn. DeepAgents
+            // often splits a turn across multiple AI messages (tool_calls →
+            // tool results → text), and rendering each as its own <Message>
+            // makes the hierarchy ambiguous.
+            type Turn =
+              | { kind: "user"; id: string; text: string }
+              | {
+                  kind: "assistant";
+                  id: string;
+                  blocks: Block[];
+                  toolCalls: ToolCall[];
+                  endIdx: number;
+                };
+            const turns: Turn[] = [];
+            for (let i = 0; i < messages.length; i++) {
+              const m = messages[i];
+              if (!m) continue;
+              if (m.type === "tool") continue;
+              if (m.type === "human") {
+                const text =
+                  typeof m.content === "string"
+                    ? m.content
+                    : JSON.stringify(m.content);
+                turns.push({ kind: "user", id: m.id ?? `u-${i}`, text });
+                continue;
+              }
+              if (m.type === "ai") {
+                const last = turns[turns.length - 1];
+                const blocks = getBlocks(m);
+                const calls = (m.tool_calls ?? []) as ToolCall[];
+                if (last?.kind === "assistant") {
+                  last.blocks.push(...blocks);
+                  last.toolCalls.push(...calls);
+                  last.endIdx = i;
+                } else {
+                  turns.push({
+                    kind: "assistant",
+                    id: m.id ?? `a-${i}`,
+                    blocks,
+                    toolCalls: calls,
+                    endIdx: i,
+                  });
+                }
+              }
             }
 
-            if (m.type === "ai") {
-              const blocks = getBlocks(m);
-              const toolCalls: ToolCall[] = m.tool_calls ?? [];
-              const isLast = i === messages.length - 1;
-              const streaming = thread.isLoading && isLast;
+            return turns.map((turn, ti) => {
+              if (turn.kind === "user") {
+                return (
+                  <Message from="user" key={turn.id}>
+                    <MessageContent>
+                      <MessageResponse>{turn.text}</MessageResponse>
+                    </MessageContent>
+                  </Message>
+                );
+              }
+
+              const isLastTurn = ti === turns.length - 1;
+              const hasPendingCalls = turn.toolCalls.some(
+                (tc) => tc.id && !toolResults.has(tc.id),
+              );
+              const streaming = thread.isLoading && isLastTurn;
+              const activityStreaming =
+                thread.isLoading && (isLastTurn || hasPendingCalls);
+
+              // Aggregate all thinking blocks from this turn (interleaved
+              // thinking emits one per tool-call step). Join with a separator
+              // so expanded view preserves the reasoning arc, but the trigger
+              // preview only surfaces the latest line.
+              const thinkingText = turn.blocks
+                .filter((b): b is Extract<Block, { type: "thinking" }> =>
+                  b.type === "thinking" && typeof b.thinking === "string",
+                )
+                .map((b) => b.thinking)
+                .join("\n\n---\n\n");
+
+              const activityCalls: ToolCall[] = [];
+              const richCalls: ToolCall[] = [];
+              for (const tc of turn.toolCalls) {
+                if (tc.name === "write_todos") continue;
+                if (getRichRenderer(tc.name)) richCalls.push(tc);
+                else activityCalls.push(tc);
+              }
 
               return (
-                <Message from="assistant" key={m.id ?? i}>
+                <Message from="assistant" key={turn.id}>
                   <MessageContent>
-                    {blocks.map((b, bi) => {
-                      if (b.type === "thinking" && typeof b.thinking === "string") {
-                        
-                        const text = b.thinking ?? "";
-                        return (
-                          <Reasoning key={bi} isStreaming={streaming}>
-                            <ReasoningTrigger />
-                            <ReasoningContent>{text}</ReasoningContent>
-                          </Reasoning>
-                        );
-                      }
+                    {thinkingText && (
+                      <Reasoning isStreaming={streaming}>
+                        {thinkingText}
+                      </Reasoning>
+                    )}
+
+                    {activityCalls.length > 0 && (
+                      <ActivitySummary
+                        toolCalls={activityCalls}
+                        toolResults={toolResults}
+                        streaming={activityStreaming}
+                      />
+                    )}
+
+                    {richCalls.map((tc) => {
+                      const resultStr = tc.id
+                        ? toolResults.get(tc.id)
+                        : undefined;
+                      const done = Boolean(resultStr);
+                      const result = resultStr
+                        ? parseToolResult<unknown>(resultStr)
+                        : undefined;
+                      const Renderer = getRichRenderer(tc.name)!;
+                      return (
+                        <Renderer
+                          key={tc.id ?? tc.name}
+                          args={tc.args}
+                          result={result}
+                          streaming={!done}
+                        />
+                      );
+                    })}
+
+                    {turn.blocks.map((b, bi) => {
                       if (b.type === "text") {
                         if (!b.text) return null;
-                        return <MessageResponse key={bi}>{b.text}</MessageResponse>;
+                        return (
+                          <MessageResponse key={`text-${bi}`}>
+                            {b.text}
+                          </MessageResponse>
+                        );
                       }
                       return null;
                     })}
-
-                    {toolCalls.map((tc) => {
-                      const resultStr = tc.id ? toolResults.get(tc.id) : undefined;
-                      const state = !resultStr
-                        ? streaming
-                          ? "input-streaming"
-                          : "input-available"
-                        : "output-available";
-
-                      let output: React.ReactNode = null;
-                      if (tc.name === "get_weather") {
-                        const result = parseToolResult<WeatherResult>(resultStr);
-                        output = (
-                          <WeatherCard
-                            args={tc.args}
-                            result={typeof result === "object" ? result : undefined}
-                            streaming={!resultStr}
-                          />
-                        );
-                      } else if (resultStr) {
-                        const result = parseToolResult<unknown>(resultStr);
-                        output = (
-                          <pre className="text-xs whitespace-pre-wrap">
-                            {typeof result === "string"
-                              ? result
-                              : JSON.stringify(result, null, 2)}
-                          </pre>
-                        );
-                      }
-
-                      return (
-                        <Tool key={tc.id ?? tc.name} defaultOpen>
-                          <ToolHeader
-                            type={`tool-${tc.name}` as `tool-${string}`}
-                            state={state}
-                          />
-                          <ToolContent>
-                            <ToolInput input={tc.args} />
-                            <ToolOutput output={output} errorText={undefined} />
-                          </ToolContent>
-                        </Tool>
-                      );
-                    })}
                   </MessageContent>
                 </Message>
               );
-            }
-
-            return null;
-          })}
+            });
+          })()}
 
           {thread.error ? (
             <div className="text-destructive text-sm">
@@ -270,26 +406,37 @@ export default function App() {
         <ConversationScrollButton />
       </Conversation>
 
-      <PromptInput
-        onSubmit={(msg, e) => {
-          e.preventDefault();
-          const text = msg.text?.trim();
-          if (!text) return;
-          thread.submit({ messages: [{ type: "human", content: text }] });
-          setInput("");
-        }}
-      >
-        <PromptInputBody>
-          <PromptInputTextarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Try: what's the weather in Tokyo?"
-          />
-        </PromptInputBody>
-        <PromptInputFooter>
-          <PromptInputSubmit status={status} onStop={() => thread.stop()} />
-        </PromptInputFooter>
-      </PromptInput>
+      {latestTodos.length > 0 && <PinnedPlan todos={latestTodos} />}
+
+      {mode === "replay" ? (
+        <ReplayControls
+          replay={replayController}
+          onPlay={triggerReplay}
+          onExit={exitReplay}
+        />
+      ) : (
+        <PromptInput
+          onSubmit={(msg, e) => {
+            e.preventDefault();
+            const text = msg.text?.trim();
+            if (!text) return;
+            recordController.noteUserInput(text);
+            thread.submit({ messages: [{ type: "human", content: text }] });
+            setInput("");
+          }}
+        >
+          <PromptInputBody>
+            <PromptInputTextarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Try: what's the weather in Tokyo?"
+            />
+          </PromptInputBody>
+          <PromptInputFooter>
+            <PromptInputSubmit status={status} onStop={() => thread.stop()} />
+          </PromptInputFooter>
+        </PromptInput>
+      )}
     </div>
   );
 }
