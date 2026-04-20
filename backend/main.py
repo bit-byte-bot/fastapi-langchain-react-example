@@ -14,7 +14,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_anthropic import ChatAnthropic
+from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 load_dotenv()
@@ -40,20 +42,72 @@ def get_weather(city: str, units: str = "fahrenheit") -> dict:
     }
 
 
-def _build_model(model_id: str) -> ChatAnthropic:
-    kwargs: dict[str, Any] = {
-        "model_name": model_id,
-        "max_tokens": 8192,
-        "thinking": {"type": "enabled", "budget_tokens": 2048},
-        "default_headers": {
-            "anthropic-beta": "interleaved-thinking-2025-05-14",
-        },
-    }
+def _use_anthropic_format(model_id: str) -> bool:
+    # Claude through our LiteLLM proxy speaks the Anthropic format natively;
+    # Gemini also works via the Vertex-Anthropic compatibility path the
+    # user has verified. Everything else (gpt*, o*, etc.) must go through
+    # ChatOpenAI — ChatAnthropic's prompt-caching middleware (added by
+    # deepagents) would stamp `cache_control` on system/tool blocks and the
+    # OpenAI endpoint rejects it as an unknown parameter.
+    m = model_id.lower()
+    return m.startswith("claude") or m.startswith("gemini")
+
+
+def _is_openai_reasoning_model(model_id: str) -> bool:
+    # gpt-5* (except gpt-5-chat, which takes normal temperature and has no
+    # reasoning channel) and the o-series emit reasoning tokens. The
+    # Responses API is the only surface that streams a summary of those
+    # reasoning tokens; Chat Completions only reports the token count.
+    m = model_id.lower()
+    if m.startswith("gpt-5-chat"):
+        return False
+    return (
+        m.startswith("gpt-5")
+        or m.startswith("o1")
+        or m.startswith("o3")
+        or m.startswith("o4")
+    )
+
+
+def _build_model(model_id: str) -> BaseChatModel:
+    if _use_anthropic_format(model_id):
+        kwargs: dict[str, Any] = {
+            "model_name": model_id,
+            "max_tokens": 8192,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "default_headers": {
+                "anthropic-beta": "interleaved-thinking-2025-05-14",
+            },
+        }
+        if LITELLM_KEY:
+            kwargs["api_key"] = LITELLM_KEY
+        if LITELLM_BASE:
+            kwargs["base_url"] = LITELLM_BASE
+        return ChatAnthropic(**kwargs)
+
+    # OpenAI-compatible path: no thinking kwarg, no anthropic-beta header,
+    # and deepagents' Anthropic prompt-caching middleware will skip us
+    # because we're not a ChatAnthropic instance. OpenAI SDK posts to
+    # {base_url}/chat/completions, and LiteLLM exposes those under /v1,
+    # so normalize.
+    oai_kwargs: dict[str, Any] = {"model": model_id}
     if LITELLM_KEY:
-        kwargs["api_key"] = LITELLM_KEY
+        oai_kwargs["api_key"] = LITELLM_KEY
     if LITELLM_BASE:
-        kwargs["base_url"] = LITELLM_BASE
-    return ChatAnthropic(**kwargs)
+        base = LITELLM_BASE.rstrip("/")
+        if not base.endswith("/v1"):
+            base = f"{base}/v1"
+        oai_kwargs["base_url"] = base
+    if _is_openai_reasoning_model(model_id):
+        # Route this model through /v1/responses so reasoning summaries stream
+        # as `{type: "reasoning", summary: [{type: "summary_text", text}]}`
+        # content blocks (output_version="responses/v1", the default in
+        # langchain-openai 1.0+). Chat Completions has no channel for the
+        # summary — only the token count — so staying on it would keep the
+        # UI silent even though the model is thinking.
+        oai_kwargs["use_responses_api"] = True
+        oai_kwargs["reasoning"] = {"summary": "auto"}
+    return ChatOpenAI(**oai_kwargs)
 
 
 SYSTEM_PROMPT = (
